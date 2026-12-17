@@ -7,7 +7,7 @@ patch-daddy runs the tests itself after every step.
 It works on Java, C# and Python projects and needs no Docker and no Git host. Nothing is pushed:
 all changes stay in your local repository and in the rule library folder.
 
-## The flow
+## Process
 
 ```mermaid
 flowchart TD
@@ -30,24 +30,70 @@ flowchart TD
     K -->|pass| Z
 ```
 
+Each step, the tool that does it, and what it runs:
+
+| # | Step | Done by | What runs | The run ends here when |
+| --- | --- | --- | --- | --- |
+| 1 | Report | PatchMate with Nexus IQ, outside patch-daddy | You write the proposed versions into `targets.json` | |
+| 2 | Baseline | The project's test runner | Your `--test` command, on the base branch | The tests fail: exit 3 |
+| 3 | Bump | renovate-local, which drives Renovate | `renovate-local --rules targets.json --group NAME` | A target was not reached: exit 1 |
+| 4 | Branch | Git | `git switch -c patch/NAME renovate/NAME` | |
+| 5 | Gate | The project's test runner | Your `--test` command | The tests pass: exit 0 |
+| 6 | Library rules | ast-grep | `ast-grep scan --rule FILE --update-all` for each stored rule, then the tests | The tests pass: exit 0 |
+| 7 | New rules | Claude Code writes them, ast-grep applies them | `claude -p ...` with the task on standard input, then `ast-grep scan --rule FILE --update-all`, then the tests | The tests pass: exit 0 |
+| 8 | Fix rounds | Claude Code | `claude -p ...` once per round, then the tests | The tests pass: exit 0. They still fail after the last round: exit 4 |
+| 9 | Result | patch-daddy | Saves the new rules to the library and prints the summary | |
+
+Steps 2 to 6 use no model. A model works only in steps 7 and 8, and patch-daddy checks it both
+times: it applies the rules itself, discards changes to protected files, and runs the tests.
+
 1. **Report.** Your report tool (PatchMate with a Nexus IQ scan, in the setup this was written
    for) proposes a version for each vulnerable package. Those versions go into `targets.json`.
    This step is yours; patch-daddy starts from the file.
 2. **Baseline.** The tests run on the base branch. If they fail before anything changed, they
    cannot judge the bump, so the run stops.
 3. **Bump.** [renovate-local](https://github.com/red-arg/renovate-local) sets every package to
-   exactly the version in `targets.json` and refreshes lock files. No model is involved. The edits
-   land as a commit on the local branch `renovate/NAME`.
+   exactly the version in `targets.json` and refreshes lock files. The edits land as a commit on
+   the local branch `renovate/NAME`.
 4. **Branch.** `patch/NAME` is created from that branch and checked out.
 5. **Gate.** The tests run. If they pass, the run is done.
-6. **Rules.** If they fail, patch-daddy applies the ast-grep rules that the rule library already
-   holds for these packages and versions. If the tests still fail, the agent is asked to write
-   new rules for interface changes (a renamed method, a moved class, a changed signature).
-   patch-daddy applies them with ast-grep and runs the tests again.
-7. **Fix.** If the tests still fail, the agent edits the code directly. The tests run after each
-   round, and the agent gets the new output in the next one.
-8. **Result.** When the tests pass, the new rules are saved to the library and the branch is left
+6. **Library rules.** If they fail, patch-daddy applies the ast-grep rules that the rule library
+   already holds for these packages and versions, and runs the tests again.
+7. **New rules.** If they still fail, the agent is asked to write rules for interface changes
+   (a renamed method, a moved class, a changed signature). patch-daddy applies them with ast-grep
+   and runs the tests again.
+8. **Fix rounds.** If they still fail, the agent edits the code directly. The tests run after
+   each round, and the agent gets the new output in the next one.
+9. **Result.** When the tests pass, the new rules are saved to the library and the branch is left
    for you to review, merge and rescan.
+
+## Stack
+
+```mermaid
+flowchart LR
+    REPORT["PatchMate + Nexus IQ"] -->|targets.json| PD["patch-daddy on Node.js"]
+    PD -->|bump| RL["renovate-local"] --> REN["Renovate"] --> PM["uv, Poetry, Pipenv, dotnet, Gradle"]
+    PD -->|gate| TEST["mvn, Gradle, dotnet test, pytest"]
+    PD -->|rewrite| SG["ast-grep"]
+    PD -->|task| CC["Claude Code"]
+    CC -->|rule files| SG
+    LIB[("Rule library")] --- SG
+```
+
+| Layer | Component | Version | Role |
+| --- | --- | --- | --- |
+| Orchestrator | patch-daddy: one JavaScript file (ES modules), Node.js built-ins only, no build step | 0.1.0 | Runs the steps in order, runs the tests, enforces the limits on the agent |
+| Runtime | Node.js | 24.22.3+ or 26.13.1+ | Runs patch-daddy, renovate-local and Renovate |
+| Version control | Git, local only | 2.23+ | Holds the `renovate/NAME` and `patch/NAME` branches. No Git host, no push |
+| Bump | [renovate-local](https://github.com/red-arg/renovate-local) | 0.3.0, pinned to a commit | Lets Renovate commit to a local repository and checks that each target was reached |
+| Bump engine | [Renovate](https://github.com/renovatebot/renovate) | 45.39.1, pinned by renovate-local | Reads and edits the project files: Maven, Gradle, NuGet, requirements files, uv, Poetry, Pipenv |
+| Lock files | The project's package manager: uv, Poetry, Pipenv, PDM, `dotnet`, the Gradle wrapper | Yours | Started by Renovate to refresh the lock file after a bump |
+| Gate | The project's test runner: `mvn`, Gradle, `dotnet test`, pytest | Yours | Decides whether a step worked |
+| Code rewrite | [ast-grep](https://ast-grep.github.io) (`@ast-grep/cli`) | 0.51.4, pinned | Applies rule files to Java, C# and Python code |
+| Agent | [Claude Code](https://code.claude.com/docs/en/headless) command line, non-interactive (`claude -p`) | Yours | Writes ast-grep rules and fixes what rules cannot. Replaceable with `--agent` |
+| Rule library | A folder of ast-grep YAML files | | Carries a fix from one repository to the next |
+| Report | PatchMate with Sonatype Nexus IQ | Yours | Source of the target versions. Outside patch-daddy |
+| Distribution | npm package, installed from GitHub | | `npm install -g git+https://github.com/red-arg/patch-daddy.git` |
 
 ## Install
 
