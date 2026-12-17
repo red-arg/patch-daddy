@@ -1,0 +1,23 @@
+{
+  "name": "patch-daddy",
+  "version": "0.1.0",
+  "description": "Bump packages to the versions in a vulnerability report, then let the tests decide: ast-grep rules and a coding agent fix what breaks",
+  "type": "module",
+  "bin": {
+    "patch-daddy": "bin/patch-daddy.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "engines": {
+    "node": "^24.22.3 || ^26.13.1"
+  },
+  "dependencies": {
+    "@ast-grep/cli": "0.51.4",
+    "renovate-local": "git+https://github.com/red-arg/renovate-local.git#ead67af97573f881d5eaba8a1f16322f14952ccb"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/red-arg/patch-daddy.git"
+  }
+}
