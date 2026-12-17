@@ -12,23 +12,30 @@
 //   7. Result    once they pass, new rules are saved to the library. The branch is left for review.
 //
 // The tests are the gate. patch-daddy runs them itself after every step that changes code, and it
-// discards any change the agent makes to the bumped files or to test files.
+// discards any change the agent makes to the bumped files or to test files. While the agent works,
+// the protect-tests hook (package claude-code-hooks) already refuses to delete or skip a test.
 //
 // Tested on Linux only.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
-  appendFileSync, copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  appendFileSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const require = createRequire(import.meta.url);
 const self = require('../package.json');
-const DEFAULT_AGENT = 'claude -p "Do the task described on standard input." --permission-mode acceptEdits '
+const CLAUDE_AGENT = 'claude -p "Do the task described on standard input." --permission-mode acceptEdits '
   + '--allowedTools "Bash(ast-grep *)"';
+// The shell that starts the agent fills in the two folders: the protect-tests hook, and a plugin
+// of patch-daddy's own that shows whether hooks ran in the session.
+const fromEnv = (name) => (process.platform === 'win32' ? `%${name}%` : `$${name}`);
+const HOOK_OPTION = ` --plugin-dir "${fromEnv('PATCH_DADDY_PROTECT_TESTS')}" --plugin-dir "${fromEnv('PATCH_DADDY_HOOK_CHECK')}"`;
 const EXIT = { pass: 0, unreached: 1, usage: 2, baseline: 3, tests: 4 };
 
 const HELP = `Usage: patch-daddy --targets targets.json [options]
@@ -46,13 +53,16 @@ Options:
   --test CMD            test command, the gate. Repeat it for several commands.
                         (default: chosen from the files in the repository root)
   --agent CMD           coding agent; it gets its task on standard input. "none" turns it off.
-                        (default: ${DEFAULT_AGENT})
+                        (default: ${CLAUDE_AGENT}
+                         ${HOOK_OPTION.trim()})
+  --no-protect-tests    start the agent without the protect-tests hook and the hook check
   --max-rounds N        rounds of direct fixes by the agent (default: 3)
   --rules-dir DIR       library of ast-grep rules shared between repositories
                         (default: ~/.patch-daddy/rules)
   --no-rule-step        do not ask the agent for new ast-grep rules; library rules still apply
-  --allow-test-edits    let rules and the agent change test files
-  --partial             carry on when some targets could not be bumped
+  --allow-test-edits    let rules and the agent change test files, but not delete them, move
+                        them away or add skip markers
+  --partial            carry on when some targets could not be bumped
   --skip-baseline       do not run the tests before the bump
   --renovate-config FILE  extra Renovate settings, such as registryUrls for an internal mirror
   --expose-env          pass your whole environment to the tools Renovate starts (proxy, CA)
@@ -71,7 +81,14 @@ Things to know:
   * The test command must install the dependencies it tests. mvn test, gradle test, dotnet test
     and uv run pytest do. A bare pytest does not.
   * The repository must be clean. It ends on the branch patch/NAME, for you to review and merge.
-  * Changes the agent makes to the bumped files or to test files are discarded.
+  * Changes the agent makes to the bumped files or to test files are discarded. With
+    --allow-test-edits a test file may be changed, but not deleted, renamed away or given a
+    skip marker.
+  * The default agent, Claude Code, loads the protect-tests hook for its run only. The hook
+    refuses to delete a test or to skip one while the agent works. The second --plugin-dir
+    is a check of patch-daddy's own; with it the summary says whether hooks ran in the
+    session. Another agent command finds the two folders in PATCH_DADDY_PROTECT_TESTS and
+    PATCH_DADDY_HOOK_CHECK.
   * Logs, prompts and new rules of a run are in .patch-daddy/NAME inside the repository.`;
 
 function fail(message, code = EXIT.usage) {
@@ -92,7 +109,8 @@ try {
       base: { type: 'string' },
       name: { type: 'string', default: 'report-bumps' },
       test: { type: 'string', multiple: true },
-      agent: { type: 'string', default: DEFAULT_AGENT },
+      agent: { type: 'string' },
+      'no-protect-tests': { type: 'boolean', default: false },
       'max-rounds': { type: 'string', default: '3' },
       'rules-dir': { type: 'string', default: join(homedir(), '.patch-daddy', 'rules') },
       'no-rule-step': { type: 'boolean', default: false },
@@ -151,10 +169,27 @@ function findAstGrep() {
   return fail('ast-grep could not be started. Reinstall patch-daddy, or put ast-grep on the PATH.');
 }
 
+// The protect-tests hook for Claude Code, from the claude-code-hooks package. While the agent
+// works, it refuses a tool call that deletes a test, renames it away or adds a skip marker.
+// patch-daddy also borrows its list of skip markers for its own check after the agent is done.
+function findProtectTests() {
+  try {
+    const dir = join(dirname(require.resolve('claude-code-hooks/package.json')), 'plugins', 'protect-tests');
+    const { version } = require(join(dir, '.claude-plugin', 'plugin.json'));
+    const { SKIP_MARKERS: markers } = require(join(dir, 'protect-tests.js'));
+    if (!Array.isArray(markers) || !markers.length) throw new Error('no skip markers');
+    return { dir, version, markers };
+  } catch {
+    return fail('The protect-tests hook (package claude-code-hooks) is missing. Reinstall patch-daddy.');
+  }
+}
+
 const renovateLocal = findRenovateLocal();
 const astGrep = findAstGrep();
+const protectTests = findProtectTests();
 if (args.version) {
-  console.log(`patch-daddy ${self.version} (renovate-local ${renovateLocal.version}, ast-grep ${astGrep.version})`);
+  console.log(`patch-daddy ${self.version} (renovate-local ${renovateLocal.version}, ast-grep ${astGrep.version}, `
+    + `protect-tests ${protectTests.version})`);
   process.exit(0);
 }
 
@@ -209,7 +244,9 @@ if (!Number.isInteger(maxRounds) || maxRounds < 0) fail('--max-rounds must be a 
 const authorParts = /^\s*(.+?)\s*<([^<>]+)>\s*$/.exec(args.author);
 if (!authorParts) fail('--author must look like "Name <email>".');
 const author = { name: authorParts[1], email: authorParts[2] };
-const useAgent = Boolean(args.agent) && args.agent !== 'none';
+const useHook = !args['no-protect-tests'];
+const agentCommand = args.agent ?? `${CLAUDE_AGENT}${useHook ? HOOK_OPTION : ''}`;
+const useAgent = Boolean(agentCommand) && agentCommand !== 'none';
 const rulesDir = resolve(args['rules-dir']);
 const renovateConfig = args['renovate-config'] ? resolve(args['renovate-config']) : null;
 if (renovateConfig && !existsSync(renovateConfig)) fail(`Cannot find the Renovate settings file ${renovateConfig}`);
@@ -223,6 +260,19 @@ if (base === 'HEAD') fail('No branch is checked out. Pass --base BRANCH.');
 if (!gitOk('rev-parse', '--verify', '-q', `refs/heads/${base}`)) fail(`There is no local branch ${base}.`);
 if (gitOk('rev-parse', '--verify', '-q', `refs/heads/${patchBranch}`)) {
   fail(`The branch ${patchBranch} already exists. Delete it (git branch -D ${patchBranch}) or pass another --name.`);
+}
+
+// The agent may edit files in the repository. It must not be able to edit the pipeline that
+// checks it, or the hook that guards it.
+if (useAgent) {
+  const inRepo = (path) => {
+    const rel = relative(realpathSync(repo), realpathSync(path));
+    return !rel.startsWith('..') && !isAbsolute(rel);
+  };
+  if (inRepo(fileURLToPath(import.meta.url)) || inRepo(protectTests.dir)) {
+    fail('patch-daddy is installed inside the repository it should patch, where the agent could change it. '
+      + 'Install it outside, for example with npm install -g, or pass --agent none.');
+  }
 }
 
 // Run files live inside the repository so that the agent can reach them, but stay out of Git.
@@ -354,11 +404,56 @@ const TEST_PATHS = [
 ];
 const isTest = (path) => TEST_PATHS.some((pattern) => pattern.test(path));
 let bumpFiles = new Set();
-const isProtected = (path) => bumpFiles.has(path) || (!args['allow-test-edits'] && isTest(path));
-const discardedPaths = new Set();
+const discardedPaths = new Map(); // path -> why its change was thrown away
+
+// Git output, or null where Git cannot answer; for questions that must not stop the run.
+const tryGit = (...gitArgs) => {
+  try {
+    return execFileSync('git', ['-C', repo, ...gitArgs], { ...GIT_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return null;
+  }
+};
+const textAtHead = (path) => tryGit('show', `HEAD:${path}`) ?? '';
+const textNow = (path) => {
+  try {
+    return readFileSync(join(repo, path), 'utf8');
+  } catch {
+    return '';
+  }
+};
+const hits = (marker, text) => text.match(new RegExp(marker.source, marker.flags.includes('g') ? marker.flags : `${marker.flags}g`))?.length ?? 0;
+
+// Ways to skip a Java, C# or Python test while it runs, which the list of the hook leaves out.
+const MORE_SKIP_MARKERS = [
+  /[[,]\s*Explicit\s*[\](]/, // NUnit: the test runs only when it is asked for by name
+  /\bAssert\s*\.\s*(?:Ignore|Inconclusive|Skip\w*)\s*\(/, // NUnit, MSTest, xUnit v3
+  /\bAssume\s*\.\s*That\s*\(/, // NUnit
+  /\bSkip\s*\.\s*If(?:Not)?\s*\(/, // Xunit.SkippableFact
+  /\bassum(?:e(?:True|False|That\w*|NoException|NotNull)|ingThat)\s*\(/, // JUnit and AssertJ assumptions
+  /\bnew\s+(?:SkipException|TestAbortedException|AssumptionViolatedException)\s*\(/, // TestNG, JUnit
+  /\bpytest\s*\.\s*(?:importorskip|exit)\s*\(/,
+  /@(?:skip|skipIf|skipUnless|expectedFailure)\b/, // from unittest import skip
+  /^[ \t]*__test__\s*=\s*False\b/m, // pytest leaves the class or module out
+];
+
+// Why a change may not stay, or null when it may. Where test edits are allowed, a test file may
+// still not disappear or be switched off. A skip marker counts when the file holds more of it
+// than before, which is how the hook counts too.
+function refusal(status, path) {
+  if (bumpFiles.has(path)) return 'bumped file';
+  if (!isTest(path)) return null;
+  if (!args['allow-test-edits']) return 'test file';
+  if (status.includes('D')) return 'test file deleted';
+  const before = status === '??' ? '' : textAtHead(path);
+  const after = textNow(path);
+  return [...protectTests.markers, ...MORE_SKIP_MARKERS].some((marker) => hits(marker, after) > hits(marker, before))
+    ? 'skip marker added' : null;
+}
 
 // After the agent or a rule ran: nothing stays committed or staged by them, and changes to
-// protected files are thrown away. Returns the paths whose changes are kept.
+// protected files are thrown away. Returns the paths whose changes are kept, and the discarded
+// ones with the reason.
 function enforceLimits(headBefore) {
   if (git('rev-parse', '--abbrev-ref', 'HEAD') !== patchBranch) {
     fail(`The agent left the branch ${patchBranch}. Stopping; look at the repository before the next run.`);
@@ -371,21 +466,38 @@ function enforceLimits(headBefore) {
   }
   const kept = [];
   const discarded = [];
+  const drop = (status, path, why) => {
+    if (status === '??') rmSync(join(repo, path), { force: true });
+    else git('checkout', 'HEAD', '--', path);
+    discarded.push(`${path} (${why})`);
+    discardedPaths.set(path, why);
+  };
+  // A removed test file is put back. A new file with the same content is the test under another
+  // name, such as FooTest.java.bak, and goes. Empty files are left out: they all look the same.
+  const removedTests = new Set();
+  const undecided = [];
   for (const [status, path] of changes('--untracked-files=all')) {
-    if (!isProtected(path)) {
-      kept.push(path);
+    if (status.includes('D') && isTest(path) && Number(tryGit('cat-file', '-s', `HEAD:${path}`)) > 0) {
+      const blob = tryGit('rev-parse', `HEAD:${path}`)?.trim();
+      if (blob) removedTests.add(blob);
+    }
+    const why = refusal(status, path);
+    if (why) drop(status, path, why);
+    else undecided.push([status, path]);
+  }
+  for (const [status, path] of undecided) {
+    const blob = status === '??' && removedTests.size ? tryGit('hash-object', '--', path)?.trim() : null;
+    if (blob && removedTests.has(blob)) {
+      drop(status, path, 'copy of a removed test file');
     } else {
-      if (status === '??') rmSync(join(repo, path), { force: true });
-      else git('checkout', 'HEAD', '--', path);
-      discarded.push(path);
-      discardedPaths.add(path);
+      kept.push(path);
     }
   }
   if (discarded.length) {
-    note(`discarded changes to ${discarded.length} protected file(s): ${discarded.slice(0, 8).join(', ')}`
+    note(`discarded ${discarded.length} change(s) to protected files: ${discarded.slice(0, 8).join(', ')}`
       + `${discarded.length > 8 ? ', ...' : ''}`);
   }
-  return kept;
+  return { kept, discarded };
 }
 
 function commit(message) {
@@ -418,14 +530,100 @@ const agentPath = astGrep.file.includes('/') || astGrep.file.includes('\\')
   ? `${dirname(astGrep.file)}${delimiter}${process.env.PATH ?? ''}`
   : process.env.PATH;
 
+// The hook check: a plugin with one hook, which writes a file when a Claude Code session starts.
+// The file shows that hooks ran in the session patch-daddy started. In bare mode, or with hooks
+// switched off in its settings, Claude Code runs none, and then protect-tests does not run either.
+// The plugin lives in a temporary folder outside the repository and is written afresh before
+// every run, so that the agent, which may edit files in the repository, cannot change a hook.
+const hookCheck = { dir: null, ran: null };
+function writeHookCheck() {
+  if (!hookCheck.dir) {
+    const folder = mkdtempSync(join(tmpdir(), 'patch-daddy-'));
+    hookCheck.dir = join(folder, 'hook-check');
+    hookCheck.ran = join(folder, 'hooks-ran');
+    process.on('exit', () => rmSync(folder, { recursive: true, force: true }));
+  }
+  const json = (file, value) => {
+    mkdirSync(dirname(join(hookCheck.dir, file)), { recursive: true });
+    writeFileSync(join(hookCheck.dir, file), `${JSON.stringify(value, null, 2)}\n`);
+  };
+  json('.claude-plugin/plugin.json', {
+    name: 'patch-daddy-hook-check', version: self.version, description: 'Writes a file when a session starts, to show that hooks run.',
+  });
+  // Claude Code fills in CLAUDE_PLUGIN_ROOT; the text is not a template of this file.
+  json('hooks/hooks.json', { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/ran.cjs"', timeout: 10 }] }] } });
+  writeFileSync(join(hookCheck.dir, 'ran.cjs'), "require('fs').writeFileSync(process.env.PATCH_DADDY_HOOKS_RAN, new Date().toISOString());\n");
+  rmSync(hookCheck.ran, { force: true });
+}
+
+const GUARD_VARIABLES = ['PATCH_DADDY_PROTECT_TESTS', 'PATCH_DADDY_HOOK_CHECK', 'PATCH_DADDY_HOOKS_RAN'];
+function agentEnv(more = {}) {
+  const env = { ...process.env, PATH: agentPath, ...more };
+  for (const name of GUARD_VARIABLES) delete env[name];
+  if (useHook) {
+    env.PATCH_DADDY_PROTECT_TESTS = protectTests.dir;
+    env.PATCH_DADDY_HOOK_CHECK = hookCheck.dir;
+    env.PATCH_DADDY_HOOKS_RAN = hookCheck.ran;
+    env.HOOK_SAFETY_LEVEL = process.env.HOOK_SAFETY_LEVEL ?? 'strict';
+  }
+  return env;
+}
+
+// Ask Claude Code whether it loads protect-tests from the folder the default command names. This
+// lists plugins; nothing is sent to a model.
+function askPluginList() {
+  const asked = spawnSync(`claude${HOOK_OPTION} plugin list --json`, {
+    cwd: repo, env: agentEnv(), encoding: 'utf8', shell: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+  });
+  const said = (text) => {
+    const line = String(text ?? '').split('\n').map((part) => part.trim()).find(Boolean);
+    return line ? ` (${line.slice(0, 160)})` : '';
+  };
+  try {
+    const entry = JSON.parse(asked.stdout).find((plugin) => plugin.installPath === protectTests.dir);
+    if (entry?.enabled) return { state: 'loaded', detail: '' };
+    if (entry) return { state: 'off', detail: said(entry.errors?.[0]) };
+    return { state: 'unknown', detail: said(asked.stderr) };
+  } catch {
+    return { state: 'unknown', detail: said(asked.stderr || asked.error?.message) };
+  }
+}
+
+// What is known about the hook after a run of the agent. The run goes on in every case: the
+// limits are enforced after each agent step with or without the hook.
+const checksHooks = useHook && agentCommand.includes('PATCH_DADDY_HOOK_CHECK');
+let pluginList = null;
+let guardLine = null;
+function guardStatus(hooksRan) {
+  if (!hooksRan) return 'NOT ACTIVE, Claude Code ran no hooks in its session (bare mode, or hooks are switched off in its settings)';
+  if (!pluginList) return 'hooks ran in the session of the agent';
+  if (pluginList.state === 'loaded') return 'active, Claude Code loaded the hook and ran hooks in its session';
+  if (pluginList.state === 'off') return `NOT ACTIVE, Claude Code reports the hook as switched off${pluginList.detail}`;
+  return `NOT CONFIRMED, hooks ran in the session, but Claude Code did not say whether it loaded protect-tests${pluginList.detail}`;
+}
+
+let agentRuns = 0;
 async function runAgent(step, prompt) {
   const promptFile = join(work, `prompt-${step}.md`);
   writeFileSync(promptFile, prompt);
-  say(`agent (${step}): ${args.agent}`);
-  const env = { ...process.env, PATH: agentPath, PATCH_DADDY_PROMPT_FILE: promptFile };
-  const { code } = await run(args.agent, { input: prompt, log: join(work, `agent-${step}.log`), env });
-  if (code === 127) fail(`The agent command could not be started: ${args.agent}`);
+  say(`agent (${step}): ${agentCommand}`);
+  agentRuns += 1;
+  if (useHook) {
+    writeHookCheck();
+    if (agentRuns === 1) {
+      note(`PATCH_DADDY_PROTECT_TESTS=${protectTests.dir}`);
+      if (args.agent === undefined) pluginList = askPluginList();
+    }
+  }
+  const env = agentEnv({ PATCH_DADDY_PROMPT_FILE: promptFile });
+  const { code } = await run(agentCommand, { input: prompt, log: join(work, `agent-${step}.log`), env });
+  if (code === 127) fail(`The agent command could not be started: ${agentCommand}`);
   if (code !== 0) note(`the agent command ended with exit code ${code}`);
+  if (checksHooks) {
+    const status = guardStatus(existsSync(hookCheck.ran));
+    if (status !== guardLine) note(`agent guard: ${status}`);
+    if (!guardLine || status.startsWith('NOT ACTIVE')) guardLine = status;
+  }
 }
 
 let bumpDiff = '';
@@ -485,13 +683,18 @@ To see what a rule matches without changing anything, run: \`ast-grep scan --rul
 - If nothing fits, write no file and say so in one sentence.
 `;
 
-const fixPrompt = (failure, round, ruleNotes) => `${promptHead(failure)}${ruleNotes.length ? `
+const fixPrompt = (failure, round, ruleNotes, rejected) => `${promptHead(failure)}${ruleNotes.length ? `
 These ast-grep rules were already applied to the code:
 
 ${ruleNotes.map((line) => `- ${line}`).join('\n')}
 ` : ''}${round > 1 ? `
 Earlier fix rounds already changed the code. Those changes are committed on this branch, and the
 test output above comes from the run after them.
+` : ''}${rejected.length ? `
+In the round before this one, the pipeline threw away your changes to these files, because they
+broke the limits below. Do not make them again; find another way.
+
+${rejected.map((line) => `- ${line}`).join('\n')}
 ` : ''}
 ## Your task: make the code work with the bumped versions
 
@@ -505,7 +708,8 @@ The pipeline enforces these. It discards changes that break them.
 - Do not change the files of the bump; the versions stay as they are:
 ${[...bumpFiles].map((file) => `  - ${file}`).join('\n')}
 ${args['allow-test-edits']
-    ? '- Change a test only where it uses an API that changed. Do not delete, skip or weaken tests.'
+    ? '- Change a test only where it uses an API that changed. Do not delete, rename away, skip or weaken tests.\n'
+      + '  A change to a test file that deletes it or adds a skip marker is thrown away as a whole.'
     : '- Do not edit, add, delete or skip tests.'}
 - Do not commit, and stay on the branch ${patchBranch}.
 - The pipeline runs the tests itself when you are done. This is fix round ${round} of ${maxRounds}.
@@ -522,6 +726,13 @@ function finish(code, headline) {
 
 say(`${self.version} on ${repo} (base branch ${base}), ${Object.keys(targets).length} target version(s)`);
 note(`tests: ${tests.join('  |  ')}`);
+if (useAgent) {
+  const hook = `protect-tests ${protectTests.version}`;
+  if (!useHook) note('agent guard: the protect-tests hook is switched off');
+  else if (args.agent === undefined) note(`agent guard: ${hook}, which Claude Code loads for its run only`);
+  else if (checksHooks) note(`agent guard: ${hook}, for your agent command to load; it names the hook check, so the summary will say whether hooks ran`);
+  else note(`agent guard: ${hook} is in PATCH_DADDY_PROTECT_TESTS for your agent command to load`);
+}
 summary.push(['base branch', base]);
 
 // 1. Baseline
@@ -619,10 +830,12 @@ if (failure && useAgent && !args['no-rule-step']) {
 let fixRounds = 0;
 if (failure && useAgent) {
   const fixBase = git('rev-parse', 'HEAD');
+  let rejected = [];
   for (let round = 1; round <= maxRounds && failure; round += 1) {
     const head = git('rev-parse', 'HEAD');
-    await runAgent(`fix-${round}`, fixPrompt(failure, round, ruleNotes));
-    const kept = enforceLimits(head);
+    await runAgent(`fix-${round}`, fixPrompt(failure, round, ruleNotes, rejected));
+    const { kept, discarded } = enforceLimits(head);
+    rejected = discarded;
     fixRounds = round;
     if (!commit(`patch-daddy fix round ${round}`)) {
       note('the agent changed nothing that may be changed');
@@ -639,14 +852,16 @@ if (failure && useAgent) {
 }
 
 // 7. Result
+if (guardLine) summary.push(['agent guard', `protect-tests ${protectTests.version}: ${guardLine}`]);
 if (ruleNotes.length) summary.push(['rules applied', ruleNotes.join(', ')]);
 if (discardedPaths.size) {
-  summary.push(['discarded', `changes to ${discardedPaths.size} protected file(s): ${[...discardedPaths].slice(0, 6).join(', ')}`]);
+  const listed = [...discardedPaths].slice(0, 6).map(([path, why]) => `${path} (${why})`).join(', ');
+  summary.push(['discarded', `changes to ${discardedPaths.size} protected file(s): ${listed}`]);
 }
 if (failure) {
   summary.push(['tests', `still fail: ${failure.command}; see ${shown(failure.log)}`]);
   if (fixRounds) summary.push(['fix rounds', `${fixRounds} of ${maxRounds} used; their commits are on the branch`]);
-  if ([...discardedPaths].some(isTest) && !args['allow-test-edits']) {
+  if ([...discardedPaths.keys()].some(isTest) && !args['allow-test-edits']) {
     summary.push(['hint', 'test files were protected; --allow-test-edits lets rules and the agent adapt them']);
   }
   finish(EXIT.tests, `FAILED: the tests do not pass on ${patchBranch}. A person has to look at it`);
@@ -665,6 +880,11 @@ for (const rule of newRules) {
 }
 if (saved.length) summary.push(['rules saved', `${saved.length} new rule file(s) in ${rulesDir}`]);
 summary.push(['tests', `pass after ${passedAfter}`]);
+const changedTests = git('diff', '-z', '--name-only', `${bumpBranch}..HEAD`).split('\0').filter((path) => path && isTest(path));
+if (changedTests.length) {
+  summary.push(['tests changed', `${changedTests.length} test file(s), read these first: ${changedTests.slice(0, 6).join(', ')}`
+    + `${changedTests.length > 6 ? ', ...' : ''}`]);
+}
 summary.push(['next', `review with "git log -p ${base}..${patchBranch}", merge, then rescan`]);
 finish(allReached ? EXIT.pass : EXIT.unreached,
   allReached ? `PASS: ${patchBranch} is ready for review` : `PARTIAL: the tests pass on ${patchBranch}, but some targets were not bumped`);

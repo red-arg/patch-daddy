@@ -1,6 +1,6 @@
 {
   "name": "patch-daddy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Bump packages to the versions in a vulnerability report, then let the tests decide: ast-grep rules and a coding agent fix what breaks",
   "type": "module",
   "bin": {
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@ast-grep/cli": "0.51.4",
+    "claude-code-hooks": "git+https://github.com/karanb192/claude-code-hooks.git#5acc9e41d7ab6954123c7e2167b0a39231bdea2b",
     "renovate-local": "git+https://github.com/red-arg/renovate-local.git#ead67af97573f881d5eaba8a1f16322f14952ccb"
   },
   "repository": {
